@@ -9,6 +9,7 @@
 [![Windows 11](https://img.shields.io/badge/Windows%2011-Home%20%7C%20Pro-0078D4?logo=windows11&logoColor=white)](#compatibilidad)
 ![x64](https://img.shields.io/badge/arquitectura-x64-555)
 ![Lenguaje C](https://img.shields.io/badge/hecho%20en-C-A8B9CC?logo=c&logoColor=white)
+[![Licencia MIT](https://img.shields.io/github/license/Daniboy2116/RelevoFC?label=licencia&color=yellow)](LICENSE)
 
 [**Descargar**](https://github.com/Daniboy2116/RelevoFC/releases/latest) ·
 [Características](#características) ·
@@ -256,3 +257,7 @@ uninstall.ps1      lo quita todo
 - [ ] Probar en Windows 10 y Windows Server
 - [ ] Soporte para ARM64 (cambiar MinHook por Detours)
 - [ ] Firmar los binarios, para que Smart App Control y los antivirus no los bloqueen
+
+## Licencia
+
+RelevoFC se distribuye bajo la [licencia MIT](LICENSE). Incluye [MinHook](https://github.com/TsudaKageyu/minhook), con licencia BSD-2-Clause.
