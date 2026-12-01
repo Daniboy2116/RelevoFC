@@ -1,0 +1,55 @@
+# Pushing a tag vX.Y.Z builds the binaries, has SignPath sign them and publishes RelevoFC.zip as a release.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write  # create the release
+  actions: read    # SignPath downloads the unsigned artifact
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build
+        shell: cmd
+        run: package.bat ${{ github.ref_name }}
+
+      - name: Upload unsigned
+        id: unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: RelevoFC-unsigned
+          path: dist/RelevoFC/
+
+      - name: Sign with SignPath
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: RelevoFC
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600  # release-signing waits for manual approval in SignPath
+          output-artifact-directory: signed
+
+      - name: Check signatures and zip
+        shell: pwsh
+        run: |
+          Get-ChildItem signed -Include *.exe, *.dll -Recurse | ForEach-Object {
+            $s = Get-AuthenticodeSignature $_.FullName
+            if ($s.Status -ne 'Valid') { throw "$($_.Name) no está firmado: $($s.Status)" }
+          }
+          Compress-Archive -Path signed/* -DestinationPath RelevoFC.zip
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create ${{ github.ref_name }} RelevoFC.zip --title ${{ github.ref_name }} --generate-notes

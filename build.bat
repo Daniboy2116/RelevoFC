@@ -2,7 +2,9 @@
 setlocal
 set ROOT=%~dp0
 set "PATH=%PATH%;C:\Program Files (x86)\Microsoft Visual Studio\Installer"
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+rem vswhere finds MSVC in any edition (local Build Tools, Enterprise on the GitHub runner).
+for /f "usebackq delims=" %%i in (`vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 if not exist "%ROOT%bin" mkdir "%ROOT%bin"
 if not exist "%ROOT%obj" mkdir "%ROOT%obj"
 set MH=%ROOT%third_party\minhook

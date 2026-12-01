@@ -258,6 +258,17 @@ uninstall.ps1      lo quita todo
 - [ ] Soporte para ARM64 (cambiar MinHook por Detours)
 - [ ] Firmar los binarios, para que Smart App Control y los antivirus no los bloqueen
 
+## Política de firma de código
+
+Firma de código gratuita proporcionada por [SignPath.io](https://about.signpath.io), certificado de [SignPath Foundation](https://signpath.org).
+
+Las releases se compilan en GitHub Actions desde este repositorio ([`release.yml`](.github/workflows/release.yml)) y solo se firma lo que sale de esa compilación.
+
+- Autores y revisores (committers, reviewers): [Daniboy2116](https://github.com/Daniboy2116)
+- Aprobadores (approvers): [Daniboy2116](https://github.com/Daniboy2116)
+
+**Privacidad:** RelevoFC no envía ningún dato a otros sistemas. Su única conexión de red es la comprobación diaria de actualizaciones, que consulta las releases públicas de este repositorio en GitHub (`api.github.com`) y, si aceptas actualizar, descarga el ZIP desde ahí.
+
 ## Licencia
 
 RelevoFC se distribuye bajo la [licencia MIT](LICENSE). Incluye [MinHook](https://github.com/TsudaKageyu/minhook), con licencia BSD-2-Clause.
