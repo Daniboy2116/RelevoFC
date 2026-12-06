@@ -11,6 +11,8 @@ permissions:
 
 jobs:
   release:
+    # Until SignPath is set up, releases are built and published by hand with package.bat.
+    if: vars.SIGNPATH_ORGANIZATION_ID != ''
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
