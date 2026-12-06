@@ -11,6 +11,8 @@ $hook = Join-Path $dst 'fc_hook.dll'
 $legacy = Join-Path $env:ProgramFiles 'FastCopy'
 
 Get-Process fc_agent -ErrorAction SilentlyContinue | Stop-Process -Force
+# Taken here, not in the elevated script: there it could be the admin who typed their password in UAC.
+$user = "$env:USERDOMAIN\$env:USERNAME"
 $loaded = (Get-Process explorer -ErrorAction SilentlyContinue).Modules | Where-Object { $_.ModuleName -eq 'fc_hook.dll' }
 
 # A DLL loaded by Explorer can't be overwritten but can be renamed out of the way.
@@ -23,6 +25,13 @@ Copy-Item '$src\fc_agent.exe', '$src\fc_hook.dll', '$src\RelevoFC.exe' '$dst' -F
 # From the downloaded zip they carry the internet mark: SmartScreen would block starting them.
 Get-ChildItem '$dst' | Unblock-File
 Unregister-ScheduledTask -TaskName 'FastCopyAgent' -Confirm:`$false -ErrorAction SilentlyContinue
+# Registered elevated: unelevated it fails with "access denied" on some machines, e.g. over a task an admin created.
+# A logon task, not HKCU\Run: on some machines Run entries start ~1 min after logon and ours was skipped.
+`$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName 'RelevoFCAgent' -Force -Settings `$settings ``
+    -Action (New-ScheduledTaskAction -Execute '$dst\fc_agent.exe') ``
+    -Trigger (New-ScheduledTaskTrigger -AtLogOn -User '$user') ``
+    -Principal (New-ScheduledTaskPrincipal -UserId '$user' -LogonType Interactive -RunLevel Limited) | Out-Null
 # The old DLL may still be loaded in Explorer: whatever can't go now goes on the next install or uninstall.
 if (Test-Path '$legacy') { Remove-Item '$legacy' -Recurse -Force -ErrorAction SilentlyContinue }
 exit 0  # a silenced error above would otherwise still make the exit code 1
@@ -30,16 +39,9 @@ exit 0  # a silenced error above would otherwise still make the exit code 1
 $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', $copy
 if ($p.ExitCode -ne 0 -or -not (Test-Path $hook)) { throw "La copia a $dst falló (código $($p.ExitCode))." }
 
-# A logon task, not HKCU\Run: on this machine Run entries start ~1 min after logon and ours was skipped.
 foreach ($name in 'RelevoFCAgent', 'FastCopyAgent') {
     Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' $name -ErrorAction SilentlyContinue
 }
-$user = "$env:USERDOMAIN\$env:USERNAME"
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0 -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName 'RelevoFCAgent' -Force -Settings $settings `
-    -Action (New-ScheduledTaskAction -Execute "$dst\fc_agent.exe") `
-    -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
-    -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited) | Out-Null
 
 if ($loaded) {
     Write-Host 'Reiniciando el Explorador para cargar la nueva versión...'
@@ -48,5 +50,6 @@ if ($loaded) {
     if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
 }
 # Through the task, not Start-Process: it runs as the normal user even if this script was run as admin.
-Start-ScheduledTask -TaskName 'RelevoFCAgent'
+# If this user may not start the admin-registered task, start the agent directly: it runs at logon anyway.
+try { Start-ScheduledTask -TaskName 'RelevoFCAgent' } catch { Start-Process "$dst\fc_agent.exe" }
 Write-Host "RelevoFC instalado en $dst"
