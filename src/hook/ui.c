@@ -43,7 +43,7 @@
 #define METER_OFF 60      // panel top -> meter top
 #define BAR_H 4
 #define GRAPH_H 120
-#define ROWS_H 104
+#define ROWS_H 126
 #define PANEL_BASE_H 108  // collapsed panel incl. the gap below it
 #define CONFLICT_H 132    // a panel asking what to do with files that already exist
 #define FOOTER_H 52
@@ -67,6 +67,7 @@ typedef struct {
     ULONGLONG lastTick, activeMs;
     LONG64 lastBytes;
     double speed, peak;  // bytes/s; speed is smoothed
+    double eta;          // seconds left, counted down and corrected slowly; 0 = unknown
     float graph[GRAPH_POINTS];
     int graphN;
 } Op;
@@ -632,26 +633,32 @@ static void PaintRows(Dlg *d, Op *o, HDC dc, RECT card)
     DrawRow(d, dc, cardBg, ROW_IN(0), x, y, right, o->move ? L"Movidos" : L"Copiados", line, DT_END_ELLIPSIS);
 
     y += S(d, 22);
+    AcquireSRWLockShared(&pr->lock);
+    wcscpy_s(line, 512, pr->phase == FC_PHASE_PLAN ? L"—" : pr->current);
+    ReleaseSRWLockShared(&pr->lock);
+    DrawRow(d, dc, cardBg, ROW_IN(1), x, y, right, L"Actual", line, DT_PATH_ELLIPSIS);
+
+    y += S(d, 22);
     StrFormatByteSizeW(dn, a, 64);
     StrFormatByteSizeW(tot, b, 64);
     StrFormatByteSizeW(tot > dn ? tot - dn : 0, c, 64);
     swprintf_s(line, 512, L"%s de %s  ·  quedan %s", a, b, c);
     // Moves read every byte twice (copy, then verify), and the totals say so.
-    DrawRow(d, dc, cardBg, ROW_IN(1), x, y, right, o->move ? L"Copia + verif." : L"Datos", line, DT_END_ELLIPSIS);
+    DrawRow(d, dc, cardBg, ROW_IN(2), x, y, right, o->move ? L"Copia + verif." : L"Datos", line, DT_END_ELLIPSIS);
 
     y += S(d, 22);
     FormatClock(o->activeMs / 1000.0, a, 64);
-    if (o->speed > 1 && !pr->paused) {
-        FormatClock((tot - dn) / o->speed, b, 64);
+    if (o->eta > 0 && !pr->paused) {
+        FormatClock(o->eta, b, 64);
         swprintf_s(line, 512, L"%s transcurrido  ·  quedan ~%s", a, b);
     } else {
         swprintf_s(line, 512, L"%s transcurrido", a);
     }
-    DrawRow(d, dc, cardBg, ROW_IN(2), x, y, right, L"Tiempo", line, DT_END_ELLIPSIS);
+    DrawRow(d, dc, cardBg, ROW_IN(3), x, y, right, L"Tiempo", line, DT_END_ELLIPSIS);
 
     y += S(d, 22);
     swprintf_s(line, 512, L"%s  →  %s", o->srcDir, o->dstDir);
-    DrawRow(d, dc, cardBg, ROW_IN(3), x, y, right, L"Ruta", line, DT_PATH_ELLIPSIS);
+    DrawRow(d, dc, cardBg, ROW_IN(4), x, y, right, L"Ruta", line, DT_PATH_ELLIPSIS);
 #undef ROW_IN
 }
 
@@ -797,10 +804,10 @@ static void PaintPanel(Dlg *d, Op *o, HDC dc, int top, int width)
         StrFormatByteSizeW(dn, done, 32);
         StrFormatByteSizeW(tot, total, 32);
         n += swprintf_s(line + n, 512 - n, L"%s%s de %s", n ? L" · " : L"", done, total);
-        if (o->speed > 1 && !pr->paused) {
+        if (o->speed > 1 && o->eta > 0 && !pr->paused) {
             WCHAR speed[32], eta[48];
             StrFormatByteSizeW((LONGLONG)o->speed, speed, 32);
-            FormatEta((tot - dn) / o->speed, eta, 48);
+            FormatEta(o->eta, eta, 48);
             swprintf_s(line + n, 512 - n, L" · %s/s · %s", speed, eta);
         }
     }
@@ -1181,6 +1188,11 @@ static void Tick(Dlg *d)
             o->activeMs += now - o->lastTick;
             if (o->speed > o->peak)
                 o->peak = o->speed;
+            // Rate: current speed blended with the overall average, so one slow file doesn't swing it.
+            // The shown value counts down by itself and only drifts 8 % per tick towards the new estimate.
+            double avg = o->activeMs ? bytes * 1000.0 / o->activeMs : 0, rate = avg > 1 ? (o->speed + avg) / 2 : o->speed;
+            double left = rate > 1 ? (pr->bytesTotal - bytes) / rate : 0;
+            o->eta = o->eta > 0 ? max(0, o->eta - (now - o->lastTick) / 1000.0) * 0.92 + left * 0.08 : left;
             // One sample per slice of progress; a fast tick fills the slices it skipped.
             if (pr->bytesTotal > 0) {
                 int idx = (int)((double)bytes / pr->bytesTotal * (GRAPH_POINTS - 1));
