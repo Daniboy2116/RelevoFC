@@ -67,6 +67,7 @@ typedef struct {
     ULONGLONG lastTick, activeMs;
     LONG64 lastBytes;
     double speed, peak;  // bytes/s; speed is smoothed
+    double etaRate;      // bytes/s, smoothed far more than speed, for the time left
     double eta;          // seconds left, counted down and corrected slowly; 0 = unknown
     float graph[GRAPH_POINTS];
     int graphN;
@@ -619,8 +620,8 @@ static void PaintRows(Dlg *d, Op *o, HDC dc, RECT card)
     int x = card.left + S(d, 12), right = card.right - S(d, 12), y = card.top + S(d, 8);
     LONG64 tot = pr->bytesTotal, dn = pr->bytesDone;
     SelectObject(dc, d->font);
-    // Rows cascade in, 70 ms of morph apart.
-#define ROW_IN(i) Clamp01((d->t - 0.55 - (i) * 0.07) / 0.3)
+    // Rows cascade in; the last one (4) must be fully in when the morph ends.
+#define ROW_IN(i) Clamp01((d->t - 0.55 - (i) * 0.035) / 0.3)
 
     if (pr->phase == FC_PHASE_PLAN) {
         wcscpy_s(line, 512, L"Calculando…");
@@ -1188,11 +1189,13 @@ static void Tick(Dlg *d)
             o->activeMs += now - o->lastTick;
             if (o->speed > o->peak)
                 o->peak = o->speed;
-            // Rate: current speed blended with the overall average, so one slow file doesn't swing it.
-            // The shown value counts down by itself and only drifts 8 % per tick towards the new estimate.
-            double avg = o->activeMs ? bytes * 1000.0 / o->activeMs : 0, rate = avg > 1 ? (o->speed + avg) / 2 : o->speed;
-            double left = rate > 1 ? (pr->bytesTotal - bytes) / rate : 0;
-            o->eta = o->eta > 0 ? max(0, o->eta - (now - o->lastTick) / 1000.0) * 0.92 + left * 0.08 : left;
+            // Time left: the smoothing window grows with the copy (2 to 30 s), so the opening burst is
+            // soon forgotten and a long copy stays steady. The shown value counts down by itself and
+            // only drifts towards the new estimate.
+            double dt = (now - o->lastTick) / 1000.0, window = min(30, max(2, o->activeMs / 4000.0));
+            o->etaRate = o->etaRate > 0 ? o->etaRate + (o->speed - o->etaRate) * min(1, dt / window) : o->speed;
+            double left = o->etaRate > 1 ? (pr->bytesTotal - bytes) / o->etaRate : 0;
+            o->eta = o->eta > 0 ? max(0, o->eta - dt) * 0.92 + left * 0.08 : left;
             // One sample per slice of progress; a fast tick fills the slices it skipped.
             if (pr->bytesTotal > 0) {
                 int idx = (int)((double)bytes / pr->bytesTotal * (GRAPH_POINTS - 1));
