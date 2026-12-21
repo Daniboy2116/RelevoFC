@@ -44,7 +44,8 @@
 #define BAR_H 4
 #define GRAPH_H 120
 #define ROWS_H 126
-#define PANEL_BASE_H 108  // collapsed panel incl. the gap below it
+#define LINES_H 48        // compact only: the two text lines below the bar, gap included
+#define PANEL_BASE_H 128  // collapsed panel incl. the gap below it
 #define CONFLICT_H 132    // a panel asking what to do with files that already exist
 #define FOOTER_H 52
 #define ICON_BTN 32
@@ -69,6 +70,10 @@ typedef struct {
     double speed, peak;  // bytes/s; speed is smoothed
     double etaRate;      // bytes/s, smoothed far more than speed, for the time left
     double eta;          // seconds left, counted down and corrected slowly; 0 = unknown
+    // What the text shows, refreshed once a second so it can be read (see Tick).
+    ULONGLONG shownAt;
+    double shownSpeed, shownEta;
+    WCHAR shownFile[MAX_PATH];
     float graph[GRAPH_POINTS];
     int graphN;
 } Op;
@@ -168,14 +173,21 @@ static void FormatClock(double seconds, PWSTR out, int cap)
         swprintf_s(out, cap, L"%d:%02d", s / 60, s % 60);
 }
 
+// Coarse on purpose: a figure that changes every few seconds is easier to read than an exact one.
 static void FormatEta(double seconds, PWSTR out, int cap)
 {
-    if (seconds < 60)
-        swprintf_s(out, cap, L"quedan %d s", (int)seconds + 1);
-    else if (seconds < 3600)
-        swprintf_s(out, cap, L"quedan %d min", (int)(seconds / 60) + 1);
-    else
-        swprintf_s(out, cap, L"quedan %d h %d min", (int)(seconds / 3600), (int)(seconds / 60) % 60);
+    int s = max(1, (int)ceil(seconds));
+    if (s > 10)
+        s = (s + 4) / 5 * 5;
+    int min = (s + 59) / 60;
+    if (s < 60)
+        swprintf_s(out, cap, s == 1 ? L"Queda %d s" : L"Quedan %d s", s);
+    else if (min < 60)
+        swprintf_s(out, cap, min == 1 ? L"Queda %d min" : L"Quedan %d min", min);
+    else {
+        min = (min + 4) / 5 * 5;
+        swprintf_s(out, cap, min < 120 ? L"Queda %d h %d min" : L"Quedan %d h %d min", min / 60, min % 60);
+    }
 }
 
 static double RealFrac(Op *o)
@@ -234,7 +246,7 @@ static int HeaderH(Dlg *d) { return d->n > 1 ? S(d, HEADER_H) : 0; }
 
 static int PanelH(Dlg *d, Op *o)
 {
-    int normal = (int)(S(d, PANEL_BASE_H) + (S(d, GRAPH_H - BAR_H) + S(d, 10 + ROWS_H)) * d->t);
+    int normal = (int)(S(d, PANEL_BASE_H) + (S(d, GRAPH_H - BAR_H) + S(d, 10 + ROWS_H - LINES_H)) * d->t);
     return (int)(Lerp(normal, S(d, CONFLICT_H), o->cf) * o->appear + 0.5);
 }
 
@@ -564,10 +576,10 @@ static void DrawMeter(Dlg *d, Op *o, HDC target, RECT r)
         SetTextColor(target, Mix(pal->text, meterBg, kk));
         if (pr->paused)
             wcscpy_s(line, 256, L"En pausa");
-        else if (pr->phase == FC_PHASE_PLAN || o->speed <= 1)
+        else if (pr->phase == FC_PHASE_PLAN || o->shownSpeed <= 1)
             wcscpy_s(line, 256, L"—");
         else {
-            StrFormatByteSizeW((LONGLONG)o->speed, a, 64);
+            StrFormatByteSizeW((LONGLONG)o->shownSpeed, a, 64);
             swprintf_s(line, 256, L"%s/s", a);
         }
         DrawTextW(target, line, -1, &tr, DT_SINGLELINE | DT_TOP | DT_NOPREFIX);
@@ -584,7 +596,8 @@ static void DrawMeter(Dlg *d, Op *o, HDC target, RECT r)
     }
 }
 
-static void DrawRow(Dlg *d, HDC dc, COLORREF bg, double a, int x, int y, int right, PCWSTR label, PCWSTR value, UINT ellipsis)
+// `left` (what remains, may be NULL) has its own column, so it stays put while `value` grows.
+static void DrawRow(Dlg *d, HDC dc, COLORREF bg, double a, int x, int y, int right, PCWSTR label, PCWSTR value, PCWSTR left, UINT ellipsis)
 {
     const Palette *pal = Pal(d);
     if (a <= 0)
@@ -594,9 +607,14 @@ static void DrawRow(Dlg *d, HDC dc, COLORREF bg, double a, int x, int y, int rig
     SetTextColor(dc, Mix(pal->sub, bg, a));
     DrawTextW(dc, label, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     r.left = r.right;
-    r.right = right;
+    r.right = left ? right - S(d, 140) : right;
     SetTextColor(dc, Mix(pal->text, bg, a));
     DrawTextW(dc, value, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | ellipsis);
+    if (left) {
+        r.left = r.right;
+        r.right = right;
+        DrawTextW(dc, left, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
 }
 
 static void PaintRows(Dlg *d, Op *o, HDC dc, RECT card)
@@ -616,50 +634,45 @@ static void PaintRows(Dlg *d, Op *o, HDC dc, RECT card)
     DeleteObject(border);
 
     FcProgress *pr = o->prog;
-    WCHAR a[64], b[64], c[64], line[512];
+    WCHAR a[64], b[64], c[64], line[512], left[80];
     int x = card.left + S(d, 12), right = card.right - S(d, 12), y = card.top + S(d, 8);
     LONG64 tot = pr->bytesTotal, dn = pr->bytesDone;
     SelectObject(dc, d->font);
     // Rows cascade in; the last one (4) must be fully in when the morph ends.
 #define ROW_IN(i) Clamp01((d->t - 0.55 - (i) * 0.035) / 0.3)
 
-    if (pr->phase == FC_PHASE_PLAN) {
+    BOOL plan = pr->phase == FC_PHASE_PLAN;
+    if (plan) {
         wcscpy_s(line, 512, L"Calculando…");
     } else {
         FormatInt(pr->filesDone, a, 64);
         FormatInt(pr->filesTotal, b, 64);
         FormatInt(pr->filesTotal - pr->filesDone, c, 64);
-        swprintf_s(line, 512, L"%s de %s  ·  quedan %s", a, b, c);
+        swprintf_s(line, 512, L"%s de %s", a, b);
+        swprintf_s(left, 80, L"quedan %s", c);
     }
-    DrawRow(d, dc, cardBg, ROW_IN(0), x, y, right, o->move ? L"Movidos" : L"Copiados", line, DT_END_ELLIPSIS);
+    DrawRow(d, dc, cardBg, ROW_IN(0), x, y, right, o->move ? L"Movidos" : L"Copiados", line, plan ? NULL : left, DT_END_ELLIPSIS);
 
     y += S(d, 22);
-    AcquireSRWLockShared(&pr->lock);
-    wcscpy_s(line, 512, pr->phase == FC_PHASE_PLAN ? L"—" : pr->current);
-    ReleaseSRWLockShared(&pr->lock);
-    DrawRow(d, dc, cardBg, ROW_IN(1), x, y, right, L"Actual", line, DT_PATH_ELLIPSIS);
+    DrawRow(d, dc, cardBg, ROW_IN(1), x, y, right, L"Actual", o->shownFile[0] ? o->shownFile : L"—", NULL, DT_END_ELLIPSIS);
 
     y += S(d, 22);
     StrFormatByteSizeW(dn, a, 64);
     StrFormatByteSizeW(tot, b, 64);
     StrFormatByteSizeW(tot > dn ? tot - dn : 0, c, 64);
-    swprintf_s(line, 512, L"%s de %s  ·  quedan %s", a, b, c);
+    swprintf_s(line, 512, L"%s de %s", a, b);
+    swprintf_s(left, 80, L"quedan %s", c);
     // Moves read every byte twice (copy, then verify), and the totals say so.
-    DrawRow(d, dc, cardBg, ROW_IN(2), x, y, right, o->move ? L"Copia + verif." : L"Datos", line, DT_END_ELLIPSIS);
+    DrawRow(d, dc, cardBg, ROW_IN(2), x, y, right, o->move ? L"Copia + verif." : L"Datos", line, plan ? NULL : left, DT_END_ELLIPSIS);
 
     y += S(d, 22);
-    FormatClock(o->activeMs / 1000.0, a, 64);
-    if (o->eta > 0 && !pr->paused) {
-        FormatClock(o->eta, b, 64);
-        swprintf_s(line, 512, L"%s transcurrido  ·  quedan ~%s", a, b);
-    } else {
-        swprintf_s(line, 512, L"%s transcurrido", a);
-    }
-    DrawRow(d, dc, cardBg, ROW_IN(3), x, y, right, L"Tiempo", line, DT_END_ELLIPSIS);
+    FormatClock(o->activeMs / 1000.0, a, 64);  // the time left is up in the headline
+    swprintf_s(line, 512, L"%s transcurrido", a);
+    DrawRow(d, dc, cardBg, ROW_IN(3), x, y, right, L"Tiempo", line, NULL, DT_END_ELLIPSIS);
 
     y += S(d, 22);
     swprintf_s(line, 512, L"%s  →  %s", o->srcDir, o->dstDir);
-    DrawRow(d, dc, cardBg, ROW_IN(4), x, y, right, L"Ruta", line, DT_PATH_ELLIPSIS);
+    DrawRow(d, dc, cardBg, ROW_IN(4), x, y, right, L"Ruta", line, NULL, DT_PATH_ELLIPSIS);
 #undef ROW_IN
 }
 
@@ -779,7 +792,7 @@ static void PaintPanel(Dlg *d, Op *o, HDC dc, int top, int width)
         return;
     }
 
-    // "45 % completado" large, with the icon buttons (child windows) to its right.
+    // "45 % completado" large and the time left at the far end, both in the same place in either view, with the icon buttons (child windows) to its right.
     int pct = (int)(RealFrac(o) * 100);
     if (pr->cancel)
         wcscpy_s(line, 512, L"Cancelando…");
@@ -791,37 +804,44 @@ static void PaintPanel(Dlg *d, Op *o, HDC dc, int top, int width)
     SelectObject(dc, d->fontTitle);
     SetTextColor(dc, pal->text);
     DrawTextW(dc, line, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (pr->phase == FC_PHASE_COPY && !pr->paused && !pr->cancel && o->shownEta > 0) {
+        FormatEta(o->shownEta, line, 512);
+        DrawTextW(dc, line, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+    }
 
     RECT meter = MeterRect(d, top, width);
     DrawMeter(d, o, dc, meter);
 
-    LONG64 tot = pr->bytesTotal, dn = pr->bytesDone;
-    if (pr->phase == FC_PHASE_PLAN) {
-        wcscpy_s(line, 512, L"Calculando…");
-    } else {
-        AcquireSRWLockShared(&pr->lock);
-        int n = swprintf_s(line, 512, L"%s", PathFindFileNameW(pr->current));
-        ReleaseSRWLockShared(&pr->lock);
-        StrFormatByteSizeW(dn, done, 32);
-        StrFormatByteSizeW(tot, total, 32);
-        n += swprintf_s(line + n, 512 - n, L"%s%s de %s", n ? L" · " : L"", done, total);
-        if (o->speed > 1 && o->eta > 0 && !pr->paused) {
-            WCHAR speed[32], eta[48];
-            StrFormatByteSizeW((LONGLONG)o->speed, speed, 32);
-            FormatEta(o->eta, eta, 48);
-            swprintf_s(line + n, 512 - n, L" · %s/s · %s", speed, eta);
+    // Compact view: amount at the left, speed at the right, the current file below. The details card
+    // has all of it, so these fade out before the card comes in.
+    double in = Clamp01(1 - d->t / 0.4);
+    if (in > 0) {
+        r.left = m;
+        r.right = right;
+        r.top = meter.bottom + S(d, 8);
+        r.bottom = r.top + S(d, 20);
+        SelectObject(dc, d->font);
+        SetTextColor(dc, Mix(pal->text, pal->bg, in));
+        if (pr->phase == FC_PHASE_PLAN) {
+            wcscpy_s(line, 512, L"Calculando…");
+        } else {
+            StrFormatByteSizeW(pr->bytesDone, done, 32);
+            StrFormatByteSizeW(pr->bytesTotal, total, 32);
+            swprintf_s(line, 512, L"%s de %s", done, total);
         }
+        DrawTextW(dc, line, -1, &r, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (pr->phase != FC_PHASE_PLAN && o->shownSpeed > 1 && !pr->paused) {
+            StrFormatByteSizeW((LONGLONG)o->shownSpeed, done, 32);
+            swprintf_s(line, 512, L"%s/s", done);
+            DrawTextW(dc, line, -1, &r, DT_SINGLELINE | DT_RIGHT | DT_NOPREFIX);
+        }
+        OffsetRect(&r, 0, S(d, 20));
+        SetTextColor(dc, Mix(pal->sub, pal->bg, in));
+        DrawTextW(dc, o->shownFile, -1, &r, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
-    SelectObject(dc, d->font);
-    SetTextColor(dc, pal->sub);
-    r.left = m;
-    r.right = right;
-    r.top = meter.bottom + S(d, 8);  // the stats line rides below the meter as it grows
-    r.bottom = r.top + S(d, 20);
-    DrawTextW(dc, line, -1, &r, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     if (d->t > 0) {
-        RECT card = { m, r.bottom + S(d, 10), right, r.bottom + S(d, 10 + ROWS_H) };
+        RECT card = { m, meter.bottom + S(d, 10), right, meter.bottom + S(d, 10 + ROWS_H) };
         PaintRows(d, o, dc, card);
     }
 }
@@ -1195,7 +1215,7 @@ static void Tick(Dlg *d)
             double dt = (now - o->lastTick) / 1000.0, window = min(30, max(2, o->activeMs / 4000.0));
             o->etaRate = o->etaRate > 0 ? o->etaRate + (o->speed - o->etaRate) * min(1, dt / window) : o->speed;
             double left = o->etaRate > 1 ? (pr->bytesTotal - bytes) / o->etaRate : 0;
-            o->eta = o->eta > 0 ? max(0, o->eta - dt) * 0.92 + left * 0.08 : left;
+            o->eta = o->eta > 0 && o->activeMs > 2000 ? max(0, o->eta - dt) * 0.92 + left * 0.08 : left;
             // One sample per slice of progress; a fast tick fills the slices it skipped.
             if (pr->bytesTotal > 0) {
                 int idx = (int)((double)bytes / pr->bytesTotal * (GRAPH_POINTS - 1));
@@ -1206,6 +1226,17 @@ static void Tick(Dlg *d)
                 if (idx + 1 > o->graphN)
                     o->graphN = idx + 1;
             }
+        }
+        if (running && now - o->shownAt >= 1000) {
+            o->shownAt = now;
+            o->shownSpeed = o->speed;
+            // Nothing for the first 2 s, still a guess. A small rise is noise: hold the figure until
+            // the countdown reaches it again or the estimate has clearly grown.
+            if (o->activeMs >= 2000 && (o->eta < o->shownEta || o->eta > o->shownEta * 1.2 + 3))
+                o->shownEta = o->eta;
+            AcquireSRWLockShared(&pr->lock);
+            wcscpy_s(o->shownFile, MAX_PATH, PathFindFileNameW(pr->current));
+            ReleaseSRWLockShared(&pr->lock);
         }
         BOOL asking = pr->conflictPending != 0;
         if (asking && !o->cbtn[0]) {
